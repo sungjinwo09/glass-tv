@@ -293,10 +293,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (!cfg.showNetworkPill) btnWifi.setVisibility(View.GONE);
         shamsiDate = findViewById(R.id.shamsiDate);
         shamsi = cfg.shamsiDate;
-        if (shamsi) {
+        // This line now carries the next prayer time (see Solat).
+        {
             shamsiDate.setVisibility(View.VISIBLE);
             TextView date = findViewById(R.id.date);
             date.setTextSize(11f);
+            shamsiDate.setTextSize(15f);
             date.setPadding(0, (int) (4 * density), 0, 0);
         }
         // Beside the clock, the date sits on the digits' baseline, and AM/PM rests halfway between
@@ -1459,7 +1461,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     // ---- top bar ---------------------------------------------------------------------------------
 
     private void updateShamsiDate() {
-        if (shamsi) shamsiDate.setText(Shamsi.today());
+        shamsiDate.setText(Solat.line(this, () -> handler.post(this::updateShamsiDate)));
     }
 
     /** Shows the Wi-Fi network name on the button when we can read it, otherwise the connection type. */

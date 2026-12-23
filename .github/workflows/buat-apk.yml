@@ -5,10 +5,116 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          repository: cocombee/glass-tv
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+      - name: Tambah waktu solat
+        run: |
+          cat > tambah.py <<'TAMAT'
+          base = 'launcher/app/src/main/'
+          def ganti(fail, lama, baru):
+              s = open(base + fail).read()
+              assert s.count(lama) == 1, (fail, lama)
+              open(base + fail, 'w').write(s.replace(lama, baru))
+          m = 'java/com/gathin/tvhome/MainActivity.java'
+          ganti(m, 'shamsi = cfg.shamsiDate;', 'shamsi = cfg.shamsiDate;\n        solatLine = findViewById(R.id.solat);')
+          ganti(m, 'private TextView shamsiDate;', 'private TextView shamsiDate;\n    private TextView solatLine;')
+          ganti(m, 'if (shamsi) shamsiDate.setText(Shamsi.today());', 'if (shamsi) shamsiDate.setText(Shamsi.today());\n        solatLine.setText(Solat.line(this, () -> handler.post(this::updateShamsiDate)));')
+          x = 'res/layout/activity_main.xml'
+          s = open(base + x).read()
+          i = s.index('android:id="@+id/topButtons"')
+          i = s.rindex('</LinearLayout>', 0, s.rindex('<LinearLayout', 0, i))
+          view = '<TextView android:id="@+id/solat" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:gravity="left" android:singleLine="true" android:textColor="#E6FFFFFF" android:textSize="17sp" android:fontFamily="@font/outfit" />\n            '
+          open(base + x, 'w').write(s[:i] + view + s[i:])
+          TAMAT
+          python3 tambah.py
+          cat > launcher/app/src/main/java/com/gathin/tvhome/Solat.java <<'TAMAT'
+          package com.gathin.tvhome;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import java.net.URL;
+          import java.util.Calendar;
+          import java.util.Locale;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          final class Solat {
+              private static final String ADDRESS =
+                  "https://www.e-solat.gov.my/index.php?r=esolatApi/takwimsolat&period=week&zone=NGS02";
+              private static long lastTry;
+
+              static String line(Context context, Runnable onLoaded) {
+                  SharedPreferences prefs = context.getSharedPreferences("solat", Context.MODE_PRIVATE);
+                  String text = read(prefs.getString("json", null));
+                  if (text != null) return text;
+                  if (System.currentTimeMillis() - lastTry > 60_000) {
+                      lastTry = System.currentTimeMillis();
+                      new Thread(() -> {
+                          try (java.util.Scanner in = new java.util.Scanner(new URL(ADDRESS).openStream(), "UTF-8")) {
+                              String json = in.useDelimiter("\\A").next();
+                              if (read(json) != null) {
+                                  prefs.edit().putString("json", json).apply();
+                                  onLoaded.run();
+                              }
+                          } catch (Exception e) {
+                              android.util.Log.w("Solat", "gagal", e);
+                          }
+                      }).start();
+                  }
+                  return "Waktu solat: tiada data";
+              }
+
+              private static String read(String json) {
+                  String[] keys = {"fajr", "dhuhr", "asr", "maghrib", "isha"};
+                  String[] names = {"Subuh", "Zohor", "Asar", "Maghrib", "Isyak"};
+                  String[] hijri = {"Muharram", "Safar", "Rabiulawal", "Rabiulakhir", "Jamadilawal",
+                      "Jamadilakhir", "Rejab", "Syaaban", "Ramadan", "Syawal", "Zulkaedah", "Zulhijjah"};
+                  String[] months = {"Jan", "Feb", "Ma", "Apr", "Ma|Me", "Jun", "Jul", "Aug|Og",
+                      "Sep", "Oct|Ok", "Nov", "Dec|Dis"};
+                  try {
+                      JSONArray days = new JSONObject(json).getJSONArray("prayerTime");
+                      Calendar now = Calendar.getInstance();
+                      String date = String.format(Locale.US, "%02d-(%s)[a-z]*-%d",
+                          now.get(Calendar.DAY_OF_MONTH), months[now.get(Calendar.MONTH)], now.get(Calendar.YEAR));
+                      for (int d = 0; d < days.length(); d++) {
+                          JSONObject today = days.getJSONObject(d);
+                          if (!today.getString("date").matches(date)) continue;
+                          int minutes = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
+                          String next = null;
+                          for (int i = 0; i < 5 && next == null; i++) {
+                              String at = today.getString(keys[i]);
+                              if (minutesOf(at) > minutes) next = names[i] + " " + format(at);
+                          }
+                          if (next == null) {
+                              JSONObject later = d + 1 < days.length() ? days.getJSONObject(d + 1) : today;
+                              next = names[0] + " " + format(later.getString("fajr"));
+                          }
+                          String[] h = today.getString("hijri").split("-");
+                          return next + "  |  " + Integer.parseInt(h[2]) + " "
+                              + hijri[Integer.parseInt(h[1]) - 1] + " " + h[0] + "H";
+                      }
+                  } catch (Exception e) {
+                      return null;
+                  }
+                  return null;
+              }
+
+              private static int minutesOf(String time) {
+                  String[] p = time.split(":");
+                  return Integer.parseInt(p[0]) * 60 + Integer.parseInt(p[1]);
+              }
+
+              private static String format(String time) {
+                  int t = minutesOf(time);
+                  return String.format(Locale.US, "%d:%02d %s",
+                      (t / 60 + 11) % 12 + 1, t % 60, t < 720 ? "AM" : "PM");
+              }
+          }
+          TAMAT
       - run: cd launcher && bash gradlew assembleRelease
       - uses: actions/upload-artifact@v4
         with:

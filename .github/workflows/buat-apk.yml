@@ -1,5 +1,10 @@
 name: Buat APK
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      playlist:
+        description: 'Link playlist Spotify'
+        required: false
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -11,31 +16,57 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Tambah waktu solat
+      - name: Ubah suai
+        env:
+          PLAYLIST: ${{ inputs.playlist }}
         run: |
           cat > tambah.py <<'TAMAT'
+          import os, re
           base = 'launcher/app/src/main/'
           def ganti(fail, lama, baru):
               s = open(base + fail).read()
               assert s.count(lama) == 1, (fail, lama)
               open(base + fail, 'w').write(s.replace(lama, baru))
           m = 'java/com/gathin/tvhome/MainActivity.java'
-          ganti(m, 'shamsi = cfg.shamsiDate;', 'shamsi = cfg.shamsiDate;\n        solatLine = findViewById(R.id.solat);')
           ganti(m, 'private TextView shamsiDate;', 'private TextView shamsiDate;\n    private TextView solatLine;')
-          ganti(m, 'if (shamsi) shamsiDate.setText(Shamsi.today());', 'if (shamsi) shamsiDate.setText(Shamsi.today());\n        solatLine.setText(Solat.line(this, () -> handler.post(this::updateShamsiDate)));')
+          ganti(m, 'shamsi = cfg.shamsiDate;', 'shamsi = cfg.shamsiDate;\n        solatLine = findViewById(R.id.solat);')
+          ganti(m, 'if (shamsi) shamsiDate.setText(Shamsi.today());', 'if (shamsi) shamsiDate.setText(Shamsi.today());\n        solatLine.setText(Solat.text(this, () -> handler.post(this::updateShamsiDate)));')
+          ganti(m, 'R.id.btnWifi, R.id.btnSettings}', 'R.id.btnWifi, R.id.btnMusic, R.id.btnSettings}')
+          ganti(m, 'id == R.id.btnWifi || id == R.id.btnSettings;', 'id == R.id.btnWifi || id == R.id.btnMusic || id == R.id.btnSettings;')
+          ganti(m, 'btnSettings.setOnKeyListener(pillKeys);', 'btnSettings.setOnKeyListener(pillKeys);\n        View btnMusic = findViewById(R.id.btnMusic);\n        btnMusic.setOnClickListener(v -> Solat.music(this));\n        btnMusic.setOnKeyListener(pillKeys);')
+
           x = 'res/layout/activity_main.xml'
           s = open(base + x).read()
           i = s.index('android:id="@+id/topButtons"')
           i = s.rindex('</LinearLayout>', 0, s.rindex('<LinearLayout', 0, i))
-          view = '<TextView android:id="@+id/solat" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:gravity="left" android:singleLine="true" android:textColor="#E6FFFFFF" android:textSize="17sp" android:fontFamily="@font/outfit" />\n            '
-          open(base + x, 'w').write(s[:i] + view + s[i:])
+          s = s[:i] + '<TextView android:id="@+id/solat" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:gravity="left" android:textColor="#E6FFFFFF" android:textSize="15sp" android:fontFamily="@font/outfit" />\n            ' + s[i:]
+          i = s.rindex('<TextView', 0, s.index('android:id="@+id/btnSettings"'))
+          s = s[:i] + '<TextView android:id="@+id/btnMusic" style="@style/TopMenuButton" android:text="\u266b Playlist" android:nextFocusDown="@+id/grid" />\n                ' + s[i:]
+          open(base + x, 'w', encoding='utf-8').write(s)
+
+          sorok = ['com.finalwire.aida64', 'com.apps.function.audiolink', 'com.google.android.play.games',
+                   'com.google.android.videos', 'com.apps.eshow', 'com.apps.esticker', 'com.mk.tv.timeclock']
+          ganti('res/values/config.xml', '<string-array name="hidden_apps">',
+                '<string-array name="hidden_apps">' + ''.join('\n        <item>%s</item>' % p for p in sorok))
+
+          found = re.search(r'playlist[/:]([A-Za-z0-9]+)', os.environ.get('PLAYLIST', ''))
+          link = 'spotify:playlist:' + found.group(1) if found else ''
+          j = 'java/com/gathin/tvhome/Solat.java'
+          open(base + j, 'w').write(open('Solat.java').read().replace('__PLAYLIST__', link))
           TAMAT
-          python3 tambah.py
-          cat > launcher/app/src/main/java/com/gathin/tvhome/Solat.java <<'TAMAT'
+          cat > Solat.java <<'TAMAT'
           package com.gathin.tvhome;
 
           import android.content.Context;
+          import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.text.SpannableStringBuilder;
+          import android.text.Spanned;
+          import android.text.style.ForegroundColorSpan;
+          import android.text.style.StyleSpan;
+          import android.widget.Toast;
           import java.net.URL;
           import java.util.Calendar;
           import java.util.Locale;
@@ -43,32 +74,76 @@ jobs:
           import org.json.JSONObject;
 
           final class Solat {
-              private static final String ADDRESS =
+              private static final String PLAYLIST = "__PLAYLIST__";
+              private static final String SOLAT =
                   "https://www.e-solat.gov.my/index.php?r=esolatApi/takwimsolat&period=week&zone=NGS02";
-              private static long lastTry;
+              private static final String CUACA = "https://api.open-meteo.com/v1/forecast"
+                  + "?latitude=2.82&longitude=101.89&current=temperature_2m,weather_code";
+              private static long solatTry;
+              private static long cuacaTry;
 
-              static String line(Context context, Runnable onLoaded) {
-                  SharedPreferences prefs = context.getSharedPreferences("solat", Context.MODE_PRIVATE);
-                  String text = read(prefs.getString("json", null));
-                  if (text != null) return text;
-                  if (System.currentTimeMillis() - lastTry > 60_000) {
-                      lastTry = System.currentTimeMillis();
-                      new Thread(() -> {
-                          try (java.util.Scanner in = new java.util.Scanner(new URL(ADDRESS).openStream(), "UTF-8")) {
-                              String json = in.useDelimiter("\\A").next();
-                              if (read(json) != null) {
-                                  prefs.edit().putString("json", json).apply();
-                                  onLoaded.run();
-                              }
-                          } catch (Exception e) {
-                              android.util.Log.w("Solat", "gagal", e);
-                          }
-                      }).start();
+              static void music(Context context) {
+                  try {
+                      Intent intent = PLAYLIST.isEmpty()
+                          ? context.getPackageManager().getLeanbackLaunchIntentForPackage("com.spotify.tv.android")
+                          : new Intent(Intent.ACTION_VIEW, Uri.parse(PLAYLIST)).setPackage("com.spotify.tv.android");
+                      context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Exception e) {
+                      Toast.makeText(context, "Spotify tak dapat dibuka", Toast.LENGTH_LONG).show();
                   }
-                  return "Waktu solat: tiada data";
               }
 
-              private static String read(String json) {
+              static CharSequence text(Context context, Runnable onLoaded) {
+                  SharedPreferences prefs = context.getSharedPreferences("solat", Context.MODE_PRIVATE);
+                  long now = System.currentTimeMillis();
+                  SpannableStringBuilder out = new SpannableStringBuilder();
+                  String hijri = prayers(prefs.getString("solat", null), out);
+                  if (hijri == null) {
+                      out.clear();
+                      out.append("Waktu solat: tiada data");
+                      hijri = "";
+                      if (now - solatTry > 60_000) {
+                          solatTry = now;
+                          fetch(SOLAT, "solat", prefs, onLoaded);
+                      }
+                  }
+                  if (now - cuacaTry > 15 * 60_000) {
+                      cuacaTry = now;
+                      fetch(CUACA, "cuaca", prefs, onLoaded);
+                  }
+                  String cuaca = weather(prefs.getString("cuaca", null), prefs.getLong("cuacaMasa", 0));
+                  String gap = cuaca.isEmpty() || hijri.isEmpty() ? "" : "  |  ";
+                  return out.append("\n").append(cuaca).append(gap).append(hijri);
+              }
+
+              private static void fetch(String address, String key, SharedPreferences prefs, Runnable onLoaded) {
+                  new Thread(() -> {
+                      try (java.util.Scanner in = new java.util.Scanner(new URL(address).openStream(), "UTF-8")) {
+                          String json = in.useDelimiter("\\A").next();
+                          SharedPreferences.Editor edit = prefs.edit().putString(key, json);
+                          if (key.equals("cuaca")) edit.putLong("cuacaMasa", System.currentTimeMillis());
+                          edit.apply();
+                          onLoaded.run();
+                      } catch (Exception e) {
+                          android.util.Log.w("Solat", "gagal", e);
+                      }
+                  }).start();
+              }
+
+              private static String weather(String json, long time) {
+                  if (System.currentTimeMillis() - time > 3 * 60 * 60_000L) return "";
+                  try {
+                      JSONObject current = new JSONObject(json).getJSONObject("current");
+                      int code = current.getInt("weather_code");
+                      String sky = code == 0 ? "Cerah" : code <= 3 ? "Berawan" : code <= 48 ? "Kabus"
+                          : code >= 95 ? "Ribut petir" : "Hujan";
+                      return Math.round(current.getDouble("temperature_2m")) + "\u00b0C " + sky;
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              private static String prayers(String json, SpannableStringBuilder out) {
                   String[] keys = {"fajr", "dhuhr", "asr", "maghrib", "isha"};
                   String[] names = {"Subuh", "Zohor", "Asar", "Maghrib", "Isyak"};
                   String[] hijri = {"Muharram", "Safar", "Rabiulawal", "Rabiulakhir", "Jamadilawal",
@@ -84,37 +159,33 @@ jobs:
                           JSONObject today = days.getJSONObject(d);
                           if (!today.getString("date").matches(date)) continue;
                           int minutes = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
-                          String next = null;
-                          for (int i = 0; i < 5 && next == null; i++) {
-                              String at = today.getString(keys[i]);
-                              if (minutesOf(at) > minutes) next = names[i] + " " + format(at);
-                          }
-                          if (next == null) {
-                              JSONObject later = d + 1 < days.length() ? days.getJSONObject(d + 1) : today;
-                              next = names[0] + " " + format(later.getString("fajr"));
+                          boolean marked = false;
+                          for (int i = 0; i < 5; i++) {
+                              String[] p = today.getString(keys[i]).split(":");
+                              int at = Integer.parseInt(p[0]) * 60 + Integer.parseInt(p[1]);
+                              if (i > 0) out.append("   ");
+                              int start = out.length();
+                              out.append(names[i] + " " + String.format(Locale.US, "%d:%02d",
+                                  (at / 60 + 11) % 12 + 1, at % 60));
+                              if (!marked && at > minutes) {
+                                  marked = true;
+                                  out.setSpan(new ForegroundColorSpan(0xFFFFD54F), start, out.length(),
+                                      Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                                  out.setSpan(new StyleSpan(Typeface.BOLD), start, out.length(),
+                                      Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                              }
                           }
                           String[] h = today.getString("hijri").split("-");
-                          return next + "  |  " + Integer.parseInt(h[2]) + " "
-                              + hijri[Integer.parseInt(h[1]) - 1] + " " + h[0] + "H";
+                          return Integer.parseInt(h[2]) + " " + hijri[Integer.parseInt(h[1]) - 1] + " " + h[0] + "H";
                       }
                   } catch (Exception e) {
                       return null;
                   }
                   return null;
               }
-
-              private static int minutesOf(String time) {
-                  String[] p = time.split(":");
-                  return Integer.parseInt(p[0]) * 60 + Integer.parseInt(p[1]);
-              }
-
-              private static String format(String time) {
-                  int t = minutesOf(time);
-                  return String.format(Locale.US, "%d:%02d %s",
-                      (t / 60 + 11) % 12 + 1, t % 60, t < 720 ? "AM" : "PM");
-              }
           }
           TAMAT
+          python3 tambah.py
       - run: cd launcher && bash gradlew assembleRelease
       - uses: actions/upload-artifact@v4
         with:
